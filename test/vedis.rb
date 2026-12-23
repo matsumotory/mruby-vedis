@@ -371,3 +371,118 @@ assert("Vedis, many changes of a file") do
     end
   end
 end
+
+assert("Vedis, the tables of a file after it is opened again") do
+  names = (0..11).map { |i| "f#{i}" }
+  all = names.inject([]) { |list, name| list + [name, "v-" + name] }
+  vedis_file(true) do |v|
+    # tables whose names start alike
+    names.each { |name| v.exec "HSET h #{name} v-#{name}" }
+    ["h1", "h11", "h111", "1", "11", "115"].each do |table|
+      ["a", "b"].each { |name| v.exec "HSET #{table} #{name} #{name}-of-#{table}" }
+    end
+    (0..11).each { |i| v.exec "SADD h m#{i}" }
+    v.exec "LPUSH h one"
+    v.exec "HSET ids 42 a"
+    v["h"] = "a key"
+  end
+  2.times do |i|
+    vedis_file do |v|
+      assert_equal all, v.exec("HGETALL h")
+      ["h1", "h11", "h111", "1", "11", "115"].each do |table|
+        assert_equal ["a", "a-of-#{table}", "b", "b-of-#{table}"], v.exec("HGETALL #{table}")
+      end
+      assert_equal (0..11).map { |n| "m#{n}" }, v.exec("SMEMBERS h")
+      assert_equal "one", v.exec("LINDEX h 0")
+      assert_equal "a", v.exec("HGET ids 42")
+      assert_equal "a key", v["h"]
+      v.exec "HDEL h1 a"
+      v.exec "HSET h1 a a-of-h1"
+      v.exec "HDEL h1 b"
+      v.exec "HSET h1 b b-of-h1"
+    end
+  end
+  vedis_file(:last) { |v| assert_equal all, v.exec("HGETALL h") }
+end
+
+def vedis_be32(n)
+  VedisHelper.bytes n, 4
+end
+
+def vedis_table_header(last_id, entries)
+  "\xca\x10" + vedis_be32(last_id) + vedis_be32(entries)
+end
+
+def vedis_table_entry(id, key, value)
+  "\xef\x32" + vedis_be32(id) + "\x02" + vedis_be32(key.size) + vedis_be32(value.size) + key + value
+end
+
+assert("Vedis, a key like that of a record of a table") do
+  record = vedis_table_header(3, 3)
+  vedis_file(true) do |v|
+    v["vt1h"] = record
+    v["vth10"] = vedis_table_entry(0, "user", "other")
+    v["key"] = "value"
+  end
+  vedis_file do |v|
+    assert_nil v.exec("HGET h user")
+    assert_equal record, v["vt1h"]
+    v.exec "HSET h user me"
+  end
+  vedis_file(:last) do |v|
+    assert_equal ["user", "me"], v.exec("HGETALL h")
+    assert_equal record, v["vt1h"]
+    assert_equal "value", v["key"]
+  end
+end
+
+assert("Vedis, the tables of a file from an earlier version") do
+  vedis_file(true) do |v|
+    v["vt:key"] = "value"
+    # h with 12 entries and then h1 with 2, which have the keys of the entries 10 and 11 of h
+    v["vt1h"] = vedis_table_header(12, 12)
+    12.times { |i| v["vth1#{i}"] = vedis_table_entry(i, "f#{i}", "v#{i}") }
+    v["vt1h1"] = vedis_table_header(2, 2)
+    ["a", "b"].each_with_index { |name, i| v["vth11#{i}"] = vedis_table_entry(i, name, name * 3) }
+    # an entry that was removed, and an integer key, which is not in the file
+    v["vt2h1"] = vedis_table_header(3, 2)
+    v["vth120"] = vedis_table_entry(0, "x", "1")
+    v["vth122"] = vedis_table_entry(2, "z", "1")
+    # enough records to fill several pages, which are read for the new keys
+    300.times { |i| v["key#{i}"] = "v" * (300 + i % 7) }
+    VedisHelper.delete v, "\0vtF"
+  end
+  2.times do
+    vedis_file do |v|
+      assert_equal ["a", "aaa", "b", "bbb"], v.exec("HGETALL h1")
+      # the last two entries are lost, and those of h1 do not take their place
+      assert_equal (0..9).inject([]) { |list, i| list + ["f#{i}", "v#{i}"] }, v.exec("HGETALL h")
+      assert_equal ["x", "z"], v.exec("SMEMBERS h1")
+      300.times { |i| assert_equal 300 + i % 7, v.strlen("key#{i}") }
+      assert_equal "value", v["vt:key"]
+      # the records have other keys now
+      assert_false v.exists?("vt1h")
+      assert_false v.exists?("vth110")
+      v.exec "HSET h1 c ccc"
+      v.exec "HDEL h1 c"
+    end
+  end
+  vedis_file(:last) { |v| assert_equal ["a", "aaa", "b", "bbb"], v.exec("HGETALL h1") }
+end
+
+assert("Vedis, the keys of the tables are not those of the program") do
+  vedis_file(true) do |v|
+    v.exec "HSET h user me"
+    ["\0vt", "\0vtF", "\0vtH1h", "\0vtx"].each do |key|
+      assert_equal "", v[key]
+      assert_false v.exists?(key)
+      assert_equal 0, v.strlen(key)
+      assert_equal "vedis error: Reserved key\n", vedis_error { v[key] = "a" }
+      assert_equal "vedis error: Reserved key\n", vedis_error { v.append(key, "a") }
+      assert_equal "vedis error: Reserved key\n", vedis_error { v.del(key) }
+    end
+    v["\0v"] = "a"
+    assert_equal "a", v["\0v"]
+  end
+  vedis_file(:last) { |v| assert_equal "me", v.exec("HGET h user") }
+end
