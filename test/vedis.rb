@@ -285,3 +285,33 @@ assert("Vedis, keys and values that are Symbols") do
   assert_equal "xyzdef", v[:abc]
   v.close
 end
+
+assert("Vedis#exec without a command") do
+  v = Vedis.new
+  v.exec "SET session alice"
+  ["", " ", "\n", ";", " ;; ; "].each do |cmd|
+    assert_equal "alice", v.exec("GET session")
+    # not the result of the command before
+    assert_nil v.exec(cmd)
+  end
+  assert_equal "alice", v.exec("; GET session ;")
+  assert_nil v.exec("GET nokey")
+  assert_nil v.exec("nocommand")
+  v.close
+end
+
+assert("Vedis, the log of the errors has those of one call") do
+  v = Vedis.new
+  v["hoge"] = "fuga"
+  30.times do |i|
+    assert_nil v.exec("nocommand#{"x" * 10000}#{i}")
+    assert_true VedisHelper.log_size(v) < 11000
+    assert_equal "", v[""]
+    assert_equal "fuga", v["hoge"]
+    assert_equal 0, VedisHelper.log_size(v)
+    v.exec "SET"
+    assert_equal "fuga", v.exec("GET hoge")
+    assert_equal 0, VedisHelper.log_size(v)
+  end
+  v.close
+end
