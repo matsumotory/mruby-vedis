@@ -20,6 +20,13 @@ MRuby::Build.new do |conf|
 end
 ```
 
+### vedis
+
+`src/vedis.c` and `src/vedis.h` come from
+[symisc/vedis](https://github.com/symisc/vedis) at commit
+`005e6be398fc905123ac61b45a4fbabff5fbff71` (version 1.2.6), with changes of this
+gem: `git log -- src/vedis.c` shows them. The build does not clone vedis.
+
 ## Usage
 
 ```ruby
