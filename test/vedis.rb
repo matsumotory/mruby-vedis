@@ -330,3 +330,44 @@ assert("Vedis#exec, any number of tables") do
   end
   v.close
 end
+
+VEDIS_FILE = "/tmp/mruby-vedis-test-file.db"
+
+# Opens the file for the block: true makes a new one, and :last removes it after that
+def vedis_file(new = false)
+  VedisHelper.unlink VEDIS_FILE if new == true
+  v = Vedis.new VEDIS_FILE
+  yield v
+ensure
+  v.close
+  VedisHelper.unlink VEDIS_FILE if new == :last
+end
+
+assert("Vedis, many changes of a file") do
+  x = 2
+  random = lambda do |n|
+    x = (x * 1103515245 + 12345) & 0x7fffffff
+    (x >> 8) % n
+  end
+
+  sizes = {}
+  vedis_file(true) do |v|
+    1000.times do
+      key = "key#{random.call(200)}"
+      if random.call(4) > 0
+        sizes[key] = random.call(8000)
+        v[key] = "v" * sizes[key]
+      elsif sizes[key]
+        assert_equal key, v.del(key)
+        sizes.delete key
+      end
+    end
+  end
+  vedis_file(:last) do |v|
+    200.times do |i|
+      key = "key#{i}"
+      assert_equal [key, !sizes[key].nil?], [key, v.exists?(key)]
+      assert_equal [key, sizes[key]], [key, v[key].size] if sizes[key]
+    end
+  end
+end
