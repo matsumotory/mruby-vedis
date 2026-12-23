@@ -315,3 +315,18 @@ assert("Vedis, the log of the errors has those of one call") do
   end
   v.close
 end
+
+assert("Vedis#exec, any number of tables") do
+  v = Vedis.new
+  users = (0...60).to_a
+  users.each { |i| v.exec "HSET session:#{i} user u#{i}" }
+  # vedis arranges its tables anew at 128, 256 and 512 of them
+  600.times do |i|
+    v.exec "SADD other:#{i} a"
+    next unless [120, 126, 128, 254, 256, 400, 512, 599].include?(i + 60) || i == 599
+    assert_equal users.map { |n| "u#{n}" }, users.map { |n| v.exec("HGET session:#{n} user") }
+    users.each { |n| v.exec "HSET session:#{n} last #{i}" }
+    assert_equal users.map { |n| ["user", "u#{n}", "last", i.to_s] }, users.map { |n| v.exec("HGETALL session:#{n}") }
+  end
+  v.close
+end
