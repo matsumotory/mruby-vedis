@@ -181,3 +181,37 @@ assert("Vedis, a store that is closed") do
   assert_raise(RuntimeError) { v.commit }
   assert_nil v.exec("GET hoge")
 end
+
+# Each object that is no key. A script can have them from a header that a
+# request does not have or has twice, or from JSON.
+NOT_KEYS = [nil, true, false, 1, 12345, 1.5, [], ["hoge"], ["a", "b", "c", "d"], {"hoge" => "fuga"}]
+
+assert("Vedis, a key that is not a String or a Symbol") do
+  v = Vedis.new
+  v["hoge"] = "fuga"
+
+  NOT_KEYS.each do |key|
+    [
+      -> { v[key] },
+      -> { v[key] = "a" },
+      -> { v.get(key) },
+      -> { v.set(key, "a") },
+      -> { v.append(key, "a") },
+      -> { v.exists?(key) },
+      -> { v.strlen(key) },
+      -> { v.del(key) }
+    ].each { |call| assert_equal "vedis key type is string or symbol", vedis_error(&call) }
+  end
+
+  assert_equal "fuga", v["hoge"]
+  assert_equal :hoge, v.del(:hoge)
+  assert_false v.exists?("hoge")
+  v.close
+end
+
+assert("Vedis.new, a file name that is not a String") do
+  [nil, 1, 1.5, :"test.db", ["test.db"]].each do |file|
+    assert_raise(TypeError) { Vedis.new file }
+  end
+  assert_raise(ArgumentError) { Vedis.new "test.db\0" }
+end
