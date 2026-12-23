@@ -5204,6 +5204,15 @@ static int pager_write_hot_dirty_pages(Pager *pPager,Page *pDirty)
 		}
 		/* Point to the next page */
 		pNext = pDirty->pPrevHot; /* Not a bug: Reverse link */
+		if( pDirty->nRef > 0 ){
+			/* The page is in use again: its user can still change it. It stays
+			 * dirty, and gets hot once more when it is no longer used.
+			 */
+			pDirty->flags &= ~PAGE_HOT_DIRTY;
+			pDirty->pPrevHot = pDirty->pNextHot = 0;
+			pDirty = pNext;
+			continue;
+		}
 		if( (pDirty->flags & PAGE_DONT_WRITE) == 0 ){
 			rc = vedisOsWrite(pPager->pfd,pDirty->zData,pPager->iPageSize,pDirty->pgno * pPager->iPageSize);
 			if( rc != VEDIS_OK ){
@@ -16267,6 +16276,26 @@ static void lhash_page_release(void *pUserData)
 	if( pPage->apCell ){
 		/* Release the cell table */
 		SyMemBackendFree(&pEngine->sAllocator,(void *)pPage->apCell);
+	}
+	if( pPage->pMaster == pPage ){
+		/* The cells of its slave pages were in its table, so these pages are
+		 * parsed again with the next master page.
+		 */
+		while( pPage->pSlave ){
+			lhpage *pSlave = pPage->pSlave;
+			pPage->pSlave = pSlave->pNextSlave;
+			pSlave->pRaw->pUserData = 0;
+			SyMemBackendPoolFree(&pEngine->sAllocator,pSlave);
+		}
+	}else{
+		/* Unlink it from its master page */
+		lhpage **ppSlave = &pPage->pMaster->pSlave;
+		while( *ppSlave && *ppSlave != pPage ){
+			ppSlave = &(*ppSlave)->pNextSlave;
+		}
+		if( *ppSlave ){
+			*ppSlave = pPage->pNextSlave;
+		}
 	}
 	/* Finally, release the whole page */
 	SyMemBackendPoolFree(&pEngine->sAllocator,pPage);
