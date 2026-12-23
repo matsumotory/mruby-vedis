@@ -486,3 +486,35 @@ assert("Vedis, the keys of the tables are not those of the program") do
   end
   vedis_file(:last) { |v| assert_equal "me", v.exec("HGET h user") }
 end
+
+assert("Vedis, long keys and values of a file") do
+  # a page has 4096 bytes, and these records go into pages of their own
+  keys = [1, 4000, 4069, 4078, 4079, 5000, 8166, 20000].map { |size| "k" * size }
+  values = [0, 1, 4000, 4077, 9000]
+  vedis_file(true) do |v|
+    keys.each { |key| values.each { |size| v[key + size.to_s] = "v" * size } }
+  end
+  2.times do
+    vedis_file do |v|
+      keys.each { |key| values.each { |size| assert_equal "v" * size, v[key + size.to_s] } }
+    end
+  end
+  vedis_file(:last) do |v|
+    keys.each { |key| values.each { |size| v.del(key + size.to_s) } }
+    keys.each { |key| values.each { |size| assert_false v.exists?(key + size.to_s) } }
+  end
+end
+
+assert("Vedis#append to a value that ends with a page of the file") do
+  # with a key of one byte, the first page has room for 4077 bytes of the value, and the next ones for 4088
+  sizes = [4076, 4077, 4078, 4077 + 4088 - 1, 4077 + 4088, 4077 + 4088 + 1]
+  vedis_file(true) do |v|
+    sizes.each do |size|
+      v["k"] = "v" * size
+      3.times { v.append "k", "x" }
+      v.append "k", "y" * 5000
+      assert_equal "v" * size + "xxx" + "y" * 5000, v["k"]
+    end
+  end
+  vedis_file(:last) { |v| assert_equal "v" * sizes[-1] + "xxx" + "y" * 5000, v["k"] }
+end
