@@ -518,3 +518,61 @@ assert("Vedis#append to a value that ends with a page of the file") do
   end
   vedis_file(:last) { |v| assert_equal "v" * sizes[-1] + "xxx" + "y" * 5000, v["k"] }
 end
+
+assert("Vedis.new with a file that is not whole") do
+  vedis_file(true) do |v|
+    5.times { |i| v["key#{i}"] = "value#{i}" }
+    v["long"] = "v" * 9000
+    v["key4"] = ""
+  end
+  whole = VedisHelper.read(VEDIS_FILE)
+  cell = whole.index("key0value0") - 26
+  page = cell - cell % 4096
+  here = cell % 4096
+  free = page + (whole.getbyte(page + 2) << 8) + whole.getbyte(page + 3)
+
+  damages = {
+    "length of a key" => [0xffffffff, 0xffffffe8, 262145, 4096, 5000, 0].map { |n| [cell + 4, VedisHelper.bytes(n, 4)] },
+    "length of a value" => [1 << 62, 0xffffffff, 4096, 9000].map { |n| [cell + 8, VedisHelper.bytes(n, 8)] },
+    "next cell" => [0xffff, 0xfff0, 4090, 1, here].map { |n| [cell + 16, VedisHelper.bytes(n, 2)] },
+    "overflow page" => [1, 2, 1 << 40].map { |n| [cell + 18, VedisHelper.bytes(n, 8)] },
+    "first cell" => [0xffff, 0xfff0, 4080, 1].map { |n| [page, VedisHelper.bytes(n, 2)] },
+    "first free block" => [0xffff, 0xfff0, 4095, 1, here].map { |n| [page + 2, VedisHelper.bytes(n, 2)] },
+    "next free block" => [0xfff0, free - page].map { |n| [free, VedisHelper.bytes(n, 2)] },
+    "size of a free block" => [0xffff, 0, 4096].map { |n| [free + 2, VedisHelper.bytes(n, 2)] },
+    "next page of the map" => [1, 2, 1 << 40].map { |n| [4096 + 32, VedisHelper.bytes(n, 8)] },
+    "number of records in the map" => [0xffffffff, 1000].map { |n| [4096 + 40, VedisHelper.bytes(n, 4)] },
+    "size of a page" => [512, 8192, 4097, 0].map { |n| [23, VedisHelper.bytes(n, 4)] },
+  }
+  files = VedisHelper.open_files
+  damages.each do |name, places|
+    places.each do |offset, bytes|
+      VedisHelper.write VEDIS_FILE, whole[0, offset] + bytes + whole[(offset + bytes.size)..-1]
+      v = Vedis.new VEDIS_FILE
+      5.times { |i| assert_true ["value#{i}", ""].include?(v["key#{i}"]), name unless name == "length of a value" && i == 0 }
+      v["key0"]
+      v["long"]
+      v.exec "HGET h user"
+      begin
+        v["key1"] = "v" * 300
+        v.append "key0", "v" * 3000
+        v["long"] = "short"
+        v.del "key2"
+      rescue RuntimeError
+      end
+      begin
+        v.close
+      rescue RuntimeError
+      end
+    end
+  end
+
+  # each file is closed again, also when it cannot be read
+  assert_equal files, VedisHelper.open_files
+
+  VedisHelper.write VEDIS_FILE, whole
+  vedis_file(:last) do |v|
+    4.times { |i| assert_equal "value#{i}", v["key#{i}"] }
+    assert_equal "v" * 9000, v["long"]
+  end
+end
