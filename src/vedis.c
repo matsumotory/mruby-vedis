@@ -14683,13 +14683,13 @@ static int lhConsumeCellkey(
 		pgno iOvfl;
 		/* Overflow page */
 		iOvfl = pCell->iOvfl;
-		/* Total usable bytes in an overflow page */
-		nByte = L_HASH_OVERFLOW_SIZE(pEngine->iPageSize);
 		for(;;){
 			if( iOvfl == 0 || nData < 1 ){
 				/* no more overflow page */
 				break;
 			}
+			/* Total usable bytes in an overflow page */
+			nByte = L_HASH_OVERFLOW_SIZE(pEngine->iPageSize);
 			/* Point to the overflow page */
 			rc = pEngine->pIo->xGet(pEngine->pIo->pHandle,iOvfl,&pOvfl);
 			if( rc != VEDIS_OK ){
@@ -14703,6 +14703,8 @@ static int lhConsumeCellkey(
 				zPayload += 8;
 				SyBigEndianUnpack16(zPayload,&pCell->iDataOfft);
 				zPayload += 2;
+				/* The first page has less room for the key */
+				nByte -= 8 + 2;
 				if( offt_only ){
 					/* Key too large, grab the data offset and return */
 					pEngine->pIo->xPageUnref(pOvfl);
@@ -15837,7 +15839,8 @@ static int lhRecordAppend(
 			nAvail = L_HASH_OVERFLOW_SIZE(pCell->pPage->pHash->iPageSize);
 			pOvfl = pNew;
 		}
-		if( (sxu64)nAvail > nDatalen ){
+		if( (sxu64)nAvail >= nDatalen ){
+			/* The data ends in this page, maybe with its last byte */
 			zRaw += nDatalen;
 			break;
 		}else{
