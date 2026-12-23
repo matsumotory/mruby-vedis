@@ -90,6 +90,18 @@ static void mrb_vedis_check_key(mrb_state *mrb, size_t key_len)
     }
 }
 
+/* The String of a key, which is a String or a Symbol */
+static mrb_value mrb_vedis_key(mrb_state *mrb, mrb_value key_obj)
+{
+    if (mrb_symbol_p(key_obj)) {
+        return mrb_sym2str(mrb, mrb_symbol(key_obj));
+    }
+    if (!mrb_string_p(key_obj)) {
+        mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
+    }
+    return key_obj;
+}
+
 static void mrb_vedis_ctx_free(mrb_state *mrb, void *p)
 {
     if (!p) { return; }
@@ -102,19 +114,18 @@ static const struct mrb_data_type vedis_ctx_type = {
 
 static mrb_value mrb_vedis_open(mrb_state *mrb, mrb_value self)
 {
-    int ret, argc;
+    int ret;
     vedis *vstore;
-    mrb_value db_file;
+    const char *db_file = ":mem:";
+
+    mrb_get_args(mrb, "|z", &db_file);
 
     vstore = (vedis *)DATA_PTR(self);
-    if (vstore) {
-        mrb_free(mrb, vstore);
-    }
+    mrb_vedis_ctx_free(mrb, vstore);
     DATA_TYPE(self) = &vedis_ctx_type;
     DATA_PTR(self) = NULL;
 
-    argc = mrb_get_args(mrb, "|o", &db_file);
-    ret = vedis_open(&vstore, argc == 0 ? ":mem:" : RSTRING_PTR(db_file));
+    ret = vedis_open(&vstore, db_file);
     if (ret != VEDIS_OK) {
         mrb_raise(mrb, E_RUNTIME_ERROR, "vedis error: Out of memory");
     }
@@ -223,16 +234,17 @@ static mrb_value mrb_vedis_del(mrb_state *mrb, mrb_value self)
 {
     int ret;
     vedis *vstore = DATA_PTR(self);
-    mrb_value key;
+    mrb_value key_obj, key;
 
-    mrb_get_args(mrb, "o", &key);
-    mrb_vedis_check_key(mrb, strlen(RSTRING_PTR(key)));
-    ret = vedis_kv_delete(vstore, RSTRING_PTR(key), -1);
+    mrb_get_args(mrb, "o", &key_obj);
+    key = mrb_vedis_key(mrb, key_obj);
+    mrb_vedis_check_key(mrb, RSTRING_LEN(key));
+    ret = vedis_kv_delete(vstore, RSTRING_PTR(key), RSTRING_LEN(key));
     if (ret != VEDIS_OK) {
         mrb_vedis_error(mrb, vstore, ret);
     }
 
-    return key;
+    return key_obj;
 }
 
 static mrb_value mrb_vedis_append_s(mrb_state *mrb, mrb_value key_obj, mrb_value val_obj, vedis *vstore)
