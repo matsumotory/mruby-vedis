@@ -215,3 +215,73 @@ assert("Vedis.new, a file name that is not a String") do
   end
   assert_raise(ArgumentError) { Vedis.new "test.db\0" }
 end
+
+# The key of each method is the whole String, whatever is in it
+VEDIS_KEYS = ["a", "a b", " a", "a ", "a;b", "; SET admin yes", "a; SET admin yes", "a; DEL admin", "a; ABORT",
+              "a; NOSUCH", "'a'", "\"a\"", "'a", "a\nb", "a\0b", "\0", "007", "1.0", "-1", "\xff\xfe", "k" * 1000]
+
+assert("Vedis, the characters of a key") do
+  v = Vedis.new
+  v["admin"] = "no"
+
+  VEDIS_KEYS.each do |key|
+    assert_equal "", v[key]
+    assert_equal "", v.get(key)
+    assert_false v.exists?(key)
+    assert_equal 0, v.strlen(key)
+  end
+
+  VEDIS_KEYS.each_with_index { |key, i| v[key] = "value #{i}" }
+  VEDIS_KEYS.each_with_index do |key, i|
+    assert_equal "value #{i}", v[key]
+    assert_equal "value #{i}", v.get(key)
+    assert_true v.exists?(key)
+    assert_equal "value #{i}".size, v.strlen(key)
+  end
+
+  VEDIS_KEYS.each_with_index { |key, i| v.append(key, "+") }
+  VEDIS_KEYS.each_with_index do |key, i|
+    assert_equal "value #{i}+", v[key]
+    assert_equal key, v.del(key)
+    assert_equal "", v[key]
+    assert_false v.exists?(key)
+  end
+
+  # no other key was read or written
+  assert_equal "no", v["admin"]
+  v.close
+end
+
+assert("Vedis, the empty key") do
+  v = Vedis.new
+  assert_equal "", v[""]
+  assert_false v.exists?("")
+  assert_equal 0, v.strlen("")
+  v.close
+end
+
+assert("Vedis, the bytes of a value") do
+  v = Vedis.new
+  ["", "a", "a b;c", "a\0b", "\0", "\xff\xfe", "v" * 100000].each do |value|
+    v["hoge"] = value
+    assert_equal value, v["hoge"]
+    assert_equal value, v.get(:hoge)
+    assert_equal value.bytesize, v.strlen("hoge")
+    assert_true v.exists?("hoge")
+  end
+  v.close
+end
+
+assert("Vedis, keys and values that are Symbols") do
+  v = Vedis.new
+  v[:abc] = :xyz
+  v[:"a-b c"] = :a_longer_symbol
+  assert_equal "xyz", v[:abc]
+  assert_equal "xyz", v["abc"]
+  assert_equal "a_longer_symbol", v[:"a-b c"]
+  assert_equal "a_longer_symbol", v["a-b c"]
+  assert_equal "", v[:xyz]
+  assert_equal true, v.append(:abc, :def)
+  assert_equal "xyzdef", v[:abc]
+  v.close
+end
