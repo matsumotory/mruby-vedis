@@ -47,6 +47,19 @@ p r1            #=> nil
 p r2            #=> ["james", "27", "dude@example.com"]
 ```
 
+### Keys and values
+
+A key is a String or a Symbol; another object raises `RuntimeError`. A key and
+a value can have any byte: `v["a b"]`, `v["a;b"]` and `v["'a'"]` are keys of
+their own. `v[key]` and `v.get(key)` return `""` for a key that the store does
+not have, `v.exists?(key)` tells the two apart, and `v.del(key)` raises
+`RuntimeError` for it. The empty key raises `RuntimeError` in `v[key] = value`,
+`v.set`, `v.append` and `v.del`.
+
+`v.exec` runs a String with commands of vedis: `;` ends a command, and quotes
+hold a key or a value with blanks together. Use the methods above, not
+`v.exec`, for a key or a value that comes from outside of the program.
+
 ## Benchmark comparing Vedis with Redis
 
 ### Simple benchmark

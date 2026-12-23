@@ -138,23 +138,13 @@ static mrb_value mrb_vedis_set(mrb_state *mrb, mrb_value self)
 {
     int ret;
     vedis *vstore = DATA_PTR(self);
-    mrb_value key_obj, val_obj;
-    const char *key = NULL;
+    mrb_value key_obj, val_obj, key;
 
     mrb_get_args(mrb, "oo", &key_obj, &val_obj);
-    switch (mrb_type(key_obj)) {
-        case MRB_TT_STRING:
-            key = RSTRING_PTR(key_obj);
-            break;
-        case MRB_TT_SYMBOL:
-            key = mrb_sym2name(mrb, mrb_obj_to_sym(mrb, key_obj));
-            break;
-        default:
-            mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
-    }
-    mrb_vedis_check_key(mrb, strlen(key));
+    key = mrb_vedis_key(mrb, key_obj);
+    mrb_vedis_check_key(mrb, RSTRING_LEN(key));
     val_obj = mrb_obj_as_string(mrb, val_obj);
-    ret = vedis_kv_store(vstore, key, strlen(key), RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
+    ret = vedis_kv_store(vstore, RSTRING_PTR(key), RSTRING_LEN(key), RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
     if (ret != VEDIS_OK) {
         mrb_vedis_error(mrb, vstore, ret);
     }
@@ -162,41 +152,45 @@ static mrb_value mrb_vedis_set(mrb_state *mrb, mrb_value self)
     return val_obj;
 }
 
+/*
+ * The number of bytes of the value of key, or -1 when the store has no such
+ * key. The functions vedis_kv_* take the key with its length. The commands of
+ * vedis_exec(), such as GET, would read it as a part of their text.
+ */
+static vedis_int64 mrb_vedis_value_len(mrb_state *mrb, vedis *vstore, mrb_value key)
+{
+    vedis_int64 len = 0;
+
+    if (!vstore) {
+        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
+    }
+    /* vedis adds a line to the log of the store for an empty key */
+    if (RSTRING_LEN(key) == 0 || vedis_kv_fetch(vstore, RSTRING_PTR(key), RSTRING_LEN(key), NULL, &len) != VEDIS_OK) {
+        return -1;
+    }
+    return len;
+}
+
 static mrb_value mrb_vedis_get(mrb_state *mrb, mrb_value self)
 {
     int ret;
     vedis *vstore = DATA_PTR(self);
-    mrb_value key_obj;
-    vedis_value *result;
-    const char *key = NULL;
+    mrb_value key_obj, key, val;
+    vedis_int64 len;
 
     mrb_get_args(mrb, "o", &key_obj);
-    switch (mrb_type(key_obj)) {
-        case MRB_TT_STRING:
-            key = mrb_str_to_cstr(mrb, key_obj);
-            break;
-        case MRB_TT_SYMBOL:
-            key = mrb_sym2name(mrb, mrb_obj_to_sym(mrb, key_obj));
-            break;
-        default:
-            mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
+    key = mrb_vedis_key(mrb, key_obj);
+    len = mrb_vedis_value_len(mrb, vstore, key);
+    if (len <= 0) {
+        return mrb_str_new_lit(mrb, "");
     }
-    /* vedis_exec_fmt() does not check it */
-    if (!vstore) {
-        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
-    }
-    ret = vedis_exec_fmt(vstore, "GET %s", key);
-    if (ret != VEDIS_OK) {
-        return mrb_nil_value();
-    }
-    ret = vedis_exec_result(vstore, &result);
+
+    val = mrb_str_new(mrb, NULL, len);
+    ret = vedis_kv_fetch(vstore, RSTRING_PTR(key), RSTRING_LEN(key), RSTRING_PTR(val), &len);
     if (ret != VEDIS_OK) {
         mrb_vedis_error(mrb, vstore, ret);
-    } else {
-        const char *val = vedis_value_to_string(result, 0);
-        return mrb_str_new_cstr(mrb, val);
     }
-    return mrb_nil_value();
+    return mrb_str_resize(mrb, val, len);
 }
 
 static mrb_value mrb_vedis_exec(mrb_state *mrb, mrb_value self)
@@ -250,24 +244,11 @@ static mrb_value mrb_vedis_del(mrb_state *mrb, mrb_value self)
 static mrb_value mrb_vedis_append_s(mrb_state *mrb, mrb_value key_obj, mrb_value val_obj, vedis *vstore)
 {
     int ret;
-    const char *key = NULL;
-    size_t key_len;
+    mrb_value key = mrb_vedis_key(mrb, key_obj);
 
-    switch (mrb_type(key_obj)) {
-        case MRB_TT_STRING:
-            key = RSTRING_PTR(key_obj);
-            key_len = RSTRING_LEN(key_obj);
-            break;
-        case MRB_TT_SYMBOL:
-            key = mrb_sym2name(mrb, mrb_obj_to_sym(mrb, key_obj));
-            key_len = strlen(key);
-            break;
-        default:
-            mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
-    }
-    mrb_vedis_check_key(mrb, key_len);
+    mrb_vedis_check_key(mrb, RSTRING_LEN(key));
     val_obj = mrb_obj_as_string(mrb, val_obj);
-    ret = vedis_kv_append(vstore, key, key_len, RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
+    ret = vedis_kv_append(vstore, RSTRING_PTR(key), RSTRING_LEN(key), RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
     if (ret != VEDIS_OK) {
         mrb_vedis_error(mrb, vstore, ret);
     }
@@ -302,75 +283,22 @@ static mrb_value mrb_vedis_append_hash(mrb_state *mrb, mrb_value self)
 
 static mrb_value mrb_vedis_exists(mrb_state *mrb, mrb_value self)
 {
-    int ret;
     vedis *vstore = DATA_PTR(self);
     mrb_value key_obj;
-    vedis_value *result;
-    const char *key = NULL;
 
     mrb_get_args(mrb, "o", &key_obj);
-    switch (mrb_type(key_obj)) {
-        case MRB_TT_STRING:
-            key = RSTRING_PTR(key_obj);
-            break;
-        case MRB_TT_SYMBOL:
-            key = mrb_sym2name(mrb, mrb_obj_to_sym(mrb, key_obj));
-            break;
-        default:
-            mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
-    }
-    /* vedis_exec_fmt() does not check it */
-    if (!vstore) {
-        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
-    }
-    ret = vedis_exec_fmt(vstore, "EXISTS %s", key);
-    if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, ret);
-    }
-    ret = vedis_exec_result(vstore, &result);
-    if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, ret);
-    }
-    if (vedis_value_to_bool(result)) {
-        return mrb_true_value();
-    }
-    return mrb_false_value();
+    return mrb_bool_value(mrb_vedis_value_len(mrb, vstore, mrb_vedis_key(mrb, key_obj)) >= 0);
 }
 
 static mrb_value mrb_vedis_strlen(mrb_state *mrb, mrb_value self)
 {
-    int ret;
     vedis *vstore = DATA_PTR(self);
     mrb_value key_obj;
-    vedis_value *result;
-    const char *key = NULL;
+    vedis_int64 len;
 
     mrb_get_args(mrb, "o", &key_obj);
-    switch (mrb_type(key_obj)) {
-        case MRB_TT_STRING:
-            key = RSTRING_PTR(key_obj);
-            break;
-        case MRB_TT_SYMBOL:
-            key = mrb_sym2name(mrb, mrb_obj_to_sym(mrb, key_obj));
-            break;
-        default:
-            mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
-    }
-    /* vedis_exec_fmt() does not check it */
-    if (!vstore) {
-        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
-    }
-    ret = vedis_exec_fmt(vstore, "STRLEN %s", key);
-    if (ret != VEDIS_OK) {
-        return mrb_nil_value();
-    }
-    ret = vedis_exec_result(vstore, &result);
-    if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, ret);
-        return mrb_nil_value();
-    } else {
-        return mrb_fixnum_value(vedis_value_to_int(result));
-    }
+    len = mrb_vedis_value_len(mrb, vstore, mrb_vedis_key(mrb, key_obj));
+    return mrb_fixnum_value(len < 0 ? 0 : len);
 }
 
 static mrb_value mrb_vedis_close(mrb_state *mrb, mrb_value self)
