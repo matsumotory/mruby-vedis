@@ -5013,7 +5013,7 @@ static int pager_extract_header(Pager *pPager,const unsigned char *zRaw,sxu32 nB
     */
     if( pPager->iPageSize<VEDIS_MIN_PAGE_SIZE || pPager->iSectorSize<32
      || pPager->iPageSize>VEDIS_MAX_PAGE_SIZE || pPager->iSectorSize>MAX_SECTOR_SIZE
-     || ((pPager->iPageSize<-1)&pPager->iPageSize)!=0    || ((pPager->iSectorSize-1)&pPager->iSectorSize)!=0 
+     || ((pPager->iPageSize-1)&pPager->iPageSize)!=0    || ((pPager->iSectorSize-1)&pPager->iSectorSize)!=0 
     ){
       return VEDIS_CORRUPT;
 	}
@@ -5078,10 +5078,12 @@ static int pager_read_db_header(Pager *pPager)
 			vedisGenErrorFormat(pPager->pDb,"No such Key/Value storage engine '%z'",pKv);
 			return VEDIS_NOTIMPLEMENTED;
 		}
-		/* Install the new KV storage engine */
-		rc = vedisPagerRegisterKvEngine(pPager,pMethods);
-		if( rc != VEDIS_OK ){
-			return rc;
+		/* The engine of this handle, and the cursor that a caller uses just now,
+		 * are those of a file that vedis makes by default.
+		 */
+		if( pMethods != pPager->pEngine->pIo->pMethods || pPager->iPageSize != vedisGetPageSize() ){
+			vedisGenError(pPager->pDb,"Database with another storage engine or page size");
+			return VEDIS_NOTIMPLEMENTED;
 		}
 	}else{
 		/* Set a default page and sector size */
@@ -5091,6 +5093,9 @@ static int pager_read_db_header(Pager *pPager)
 		pPager->dbSize = 0;
 	}
 	/* Allocate a temporary page size */
+	if( pPager->zTmpPage ){
+		SyMemBackendFree(pPager->pAllocator,(void *)pPager->zTmpPage);
+	}
 	pPager->zTmpPage = (unsigned char *)SyMemBackendAlloc(pPager->pAllocator,(sxu32)pPager->iPageSize);
 	if( pPager->zTmpPage == 0 ){
 		vedisGenOutofMem(pPager->pDb);
@@ -5138,7 +5143,7 @@ static int pager_create_header(Pager *pPager)
 ** occurs while locking the database, checking for a hot-journal file or 
 ** rolling back a journal file, the IO error code is returned.
 */
-static int pager_shared_lock(Pager *pPager)
+static int pager_open_db(Pager *pPager)
 {
 	int rc = VEDIS_OK;
 	if( pPager->iState == PAGER_OPEN ){
@@ -5204,6 +5209,20 @@ static int pager_shared_lock(Pager *pPager)
 		}else if( rc == VEDIS_BUSY ){
 			vedisGenError(pPager->pDb,"Another process or thread have a reserved or exclusive lock on this database");
 		}		
+	}
+	return rc;
+}
+/*
+ * Obtain a shared lock, and open the database file first when it is not open.
+ * The file is closed again when that fails: the next call opens it anew.
+ */
+static int pager_shared_lock(Pager *pPager)
+{
+	int rc = pager_open_db(pPager);
+	if( rc != VEDIS_OK && pPager->iState == PAGER_OPEN && pPager->pfd ){
+		pager_unlock_db(pPager,NO_LOCK);
+		vedisOsCloseFree(pPager->pAllocator,pPager->pfd);
+		pPager->pfd = 0;
 	}
 	return rc;
 }
@@ -11160,6 +11179,9 @@ static void * MemBackendAlloc(SyMemBackend *pBackend, sxu32 nByte)
 	/* Append an extra block so we can tracks allocated chunks and avoid memory
 	 * leaks.
 	 */
+	if( nByte > SXU32_HIGH - sizeof(SyMemBlock) ){
+		return 0;
+	}
 	nByte += sizeof(SyMemBlock);
 	for(;;){
 		pBlock = (SyMemBlock *)pBackend->pMethods->xAlloc(nByte);
@@ -11212,6 +11234,9 @@ static void * MemBackendRealloc(SyMemBackend *pBackend, void * pOld, sxu32 nByte
 		return 0;
 	}
 #endif
+	if( nByte > SXU32_HIGH - sizeof(SyMemBlock) ){
+		return 0;
+	}
 	nByte += sizeof(SyMemBlock);
 	pPrev = pBlock->pPrev;
 	pNext = pBlock->pNext;
@@ -11744,6 +11769,9 @@ static sxi32 BlobPrepareGrow(SyBlob *pBlob, sxu32 *pByte)
 		return SXRET_OK;
 	}
 	if( pBlob->mByte > 0 ){
+		if( (sxu64)nByte + (sxu64)pBlob->mByte * 2 + SXBLOB_MIN_GROWTH > SXU32_HIGH ){
+			return SXERR_MEM;
+		}
 		nByte = nByte + pBlob->mByte * 2 + SXBLOB_MIN_GROWTH;
 	}else if ( nByte < SXBLOB_MIN_GROWTH ){
 		nByte = SXBLOB_MIN_GROWTH;
@@ -14093,6 +14121,13 @@ struct lhash_kv_engine
 	sxu32 nMagic;                 /* Magic number to identify a valid linear hash disk database */
 };
 /*
+ * Number of pages in the file, which no chain of pages can be longer than.
+ */
+static pgno lhTotalPages(lhash_kv_engine *pEngine)
+{
+	return ((Pager *)pEngine->pIo->pHandle)->dbSize;
+}
+/*
  * Given a logical bucket number, return the record associated with it.
  */
 static lhash_bmap_rec * lhMapFindBucket(lhash_kv_engine *pEngine,pgno iLogic)
@@ -14207,7 +14242,7 @@ static int lhMapLoadPage(lhash_kv_engine *pEngine,lhash_bmap_page *pMap,const un
 	}
 	/* Start processing */
 	for( n = 0; n < pMap->nRec ; ++n ){
-		if( zRaw >= zEnd ){
+		if( zEnd - zRaw < 8/* Logical number */ + 8/* Real number */ ){
 			break;
 		}
 		/* Extract the logical and real bucket number */
@@ -14420,17 +14455,23 @@ static lhcell * lhFindCell(
 	return 0;
 }
 /*
- * Parse a raw cell fetched from disk.
+ * Parse a raw cell fetched from disk. pUsed counts the bytes of the page that
+ * its cells, its free blocks and its header take.
  */
-static int lhParseOneCell(lhpage *pPage,const unsigned char *zRaw,const unsigned char *zEnd,lhcell **ppOut)
+static int lhParseOneCell(lhpage *pPage,sxu16 iOfft,sxu32 *pUsed,lhcell **ppOut)
 {
-	sxu16 iNext,iOfft;
+	const unsigned char *zRaw = &pPage->pRaw->zData[iOfft];
+	sxu32 nPageSize = (sxu32)pPage->pHash->iPageSize;
 	sxu32 iHash,nKey;
+	sxu16 iNext;
 	lhcell *pCell;
-	sxu64 nData;
+	sxu64 nData,nMax;
+	pgno iOvfl;
 	int rc;
-	/* Offset this cell is stored */
-	iOfft = (sxu16)(zRaw - (const unsigned char *)pPage->pRaw->zData);
+	/* The header of the cell has to be inside of the page */
+	if( iOfft < L_HASH_PAGE_HDR_SZ || (sxu32)iOfft + L_HASH_CELL_SZ > nPageSize ){
+		return VEDIS_CORRUPT;
+	}
 	/* 4 byte hash number */
 	SyBigEndianUnpack32(zRaw,&iHash);
 	zRaw += 4;	
@@ -14442,11 +14483,21 @@ static int lhParseOneCell(lhpage *pPage,const unsigned char *zRaw,const unsigned
 	zRaw += 8;
 	/* 2 byte offset of the next cell */
 	SyBigEndianUnpack16(zRaw,&iNext);
-	/* Perform a sanity check */
-	if( iNext > 0 && &pPage->pRaw->zData[iNext] >= zEnd ){
+	zRaw += 2;
+	/* Overflow page if any */
+	SyBigEndianUnpack64(zRaw,&iOvfl);
+	/* And so does its payload, or the overflow pages have it, which are not
+	 * more than those of the file.
+	 */
+	nMax = iOvfl == 0 ? nPageSize - iOfft - L_HASH_CELL_SZ : lhTotalPages(pPage->pHash) * nPageSize;
+	if( nData > nMax || nKey > nMax - nData ){
 		return VEDIS_CORRUPT;
 	}
-	zRaw += 2;
+	*pUsed += L_HASH_CELL_SZ + (iOvfl == 0 ? nKey + (sxu32)nData : 0);
+	if( *pUsed > nPageSize ){
+		/* Cells or free blocks that overlap, or a cell that comes twice */
+		return VEDIS_CORRUPT;
+	}
 	pCell = lhNewCell(pPage->pHash,pPage);
 	if( pCell == 0 ){
 		return VEDIS_NOMEM;
@@ -14456,13 +14507,20 @@ static int lhParseOneCell(lhpage *pPage,const unsigned char *zRaw,const unsigned
 	pCell->nKey  = nKey;
 	pCell->nData = nData;
 	pCell->nHash = iHash;
-	/* Overflow page if any */
-	SyBigEndianUnpack64(zRaw,&pCell->iOvfl);
-	zRaw += 8;
+	pCell->iOvfl = iOvfl;
 	/* Cell offset */
 	pCell->iStart = iOfft;
 	/* Consume the key */
 	rc = lhConsumeCellkey(pCell,vedisDataConsumer,&pCell->sKey,pCell->nKey > 262144 /* 256 KB */? 1 : 0);
+	if( rc == VEDIS_OK && pCell->nKey <= 262144 && SyBlobLength(&pCell->sKey) != pCell->nKey ){
+		/* The overflow pages end before the key does */
+		rc = VEDIS_CORRUPT;
+	}
+	if( rc == VEDIS_CORRUPT ){
+		SyBlobRelease(&pCell->sKey);
+		SyMemBackendPoolFree(&pPage->pHash->sAllocator,pCell);
+		return rc;
+	}
 	if( rc != VEDIS_OK ){
 		/* TICKET: 14-32-chm@symisc.net: Key too large for memory */
 		SyBlobRelease(&pCell->sKey);
@@ -14482,38 +14540,34 @@ static int lhParseOneCell(lhpage *pPage,const unsigned char *zRaw,const unsigned
  */
 static int lhPageFreeSpace(lhpage *pPage)
 {
-	const unsigned char *zEnd,*zRaw = pPage->pRaw->zData;
-	lhphdr *pHdr = &pPage->sHdr;
+	sxu32 nPageSize = (sxu32)pPage->pHash->iPageSize;
+	const unsigned char *zRaw;
+	sxu16 iOfft = pPage->sHdr.iFree;
 	sxu16 iNext,iAmount;
-	sxu16 nFree = 0;
-	if( pHdr->iFree < 1 ){
-		/* Don't bother processing, the page is full */
-		pPage->nFree = 0;
-		return VEDIS_OK;
-	}
-	/* Point to first free block */
-	zEnd = &zRaw[pPage->pHash->iPageSize];
-	zRaw += pHdr->iFree;
-	for(;;){
-		/* Offset of the next free block */
-		SyBigEndianUnpack16(zRaw,&iNext);
-		zRaw += 2;
-		/* Available space on this block */
-		SyBigEndianUnpack16(zRaw,&iAmount);
-		nFree += iAmount;
-		if( iNext < 1 ){
-			/* No more free blocks */
-			break;
-		}
-		/* Point to the next free block*/
-		zRaw = &pPage->pRaw->zData[iNext];
-		if( zRaw >= zEnd ){
-			/* Corrupt page */
+	sxu32 nFree = 0;
+	while( iOfft > 0 ){
+		/* The header of the block, and the block, have to be inside of the page */
+		if( iOfft < L_HASH_PAGE_HDR_SZ || (sxu32)iOfft + 4 > nPageSize ){
 			return VEDIS_CORRUPT;
 		}
+		zRaw = &pPage->pRaw->zData[iOfft];
+		/* Offset of the next free block */
+		SyBigEndianUnpack16(zRaw,&iNext);
+		/* Available space on this block */
+		SyBigEndianUnpack16(&zRaw[2],&iAmount);
+		if( iAmount < 4 || (sxu32)iOfft + iAmount > nPageSize ){
+			return VEDIS_CORRUPT;
+		}
+		nFree += iAmount;
+		if( nFree > nPageSize - L_HASH_PAGE_HDR_SZ ){
+			/* Blocks that overlap, or a block that comes twice */
+			return VEDIS_CORRUPT;
+		}
+		/* Point to the next free block */
+		iOfft = iNext;
 	}
 	/* Save the amount of free space */
-	pPage->nFree = nFree;
+	pPage->nFree = (sxu16)nFree;
 	return VEDIS_OK;
 }
 /*
@@ -14521,38 +14575,24 @@ static int lhPageFreeSpace(lhpage *pPage)
  */
 static int lhLoadCells(lhpage *pPage)
 {
-	const unsigned char *zEnd,*zRaw = pPage->pRaw->zData;
-	lhphdr *pHdr = &pPage->sHdr;
 	lhcell *pCell = 0; /* cc warning */
+	sxu16 iOfft = pPage->sHdr.iOfft;
+	sxu32 nUsed;
 	int rc;
 	/* Calculate the amount of free space available first */
 	rc = lhPageFreeSpace(pPage);
 	if( rc != VEDIS_OK ){
 		return rc;
 	}
-	if( pHdr->iOfft < 1 ){
-		/* Don't bother processing, the page is empty */
-		return VEDIS_OK;
-	}
-	/* Point to first cell */
-	zRaw += pHdr->iOfft;
-	zEnd = &zRaw[pPage->pHash->iPageSize];
-	for(;;){
+	nUsed = L_HASH_PAGE_HDR_SZ + pPage->nFree;
+	while( iOfft > 0 ){
 		/* Parse a single cell */
-		rc = lhParseOneCell(pPage,zRaw,zEnd,&pCell);
+		rc = lhParseOneCell(pPage,iOfft,&nUsed,&pCell);
 		if( rc != VEDIS_OK ){
 			return rc;
 		}
-		if( pCell->iNext < 1 ){
-			/* No more cells */
-			break;
-		}
 		/* Point to the next cell */
-		zRaw = &pPage->pRaw->zData[pCell->iNext];
-		if( zRaw >= zEnd ){
-			/* Corrupt page */
-			return VEDIS_CORRUPT;
-		}
+		iOfft = pCell->iNext;
 	}
 	/* All done */
 	return VEDIS_OK;
@@ -14705,6 +14745,10 @@ static int lhConsumeCellkey(
 				zPayload += 2;
 				/* The first page has less room for the key */
 				nByte -= 8 + 2;
+				if( pCell->iDataOfft < 8 || (int)pCell->iDataOfft > pEngine->iPageSize ){
+					pEngine->pIo->xPageUnref(pOvfl);
+					return VEDIS_CORRUPT;
+				}
 				if( offt_only ){
 					/* Key too large, grab the data offset and return */
 					pEngine->pIo->xPageUnref(pOvfl);
@@ -14824,6 +14868,7 @@ static int lhash_read_header(lhash_kv_engine *pEngine,vedis_page *pHeader)
 {
 	const unsigned char *zRaw = pHeader->zData;
 	lhash_bmap_page *pMap;
+	pgno nPage = 0;
 	sxu32 nHash;
 	int rc;
 	pEngine->pHeader = pHeader;
@@ -14877,6 +14922,9 @@ static int lhash_read_header(lhash_kv_engine *pEngine,vedis_page *pHeader)
 		if( iNext == 0 ){
 			/* No more map pages */
 			break;
+		}
+		if( nPage++ >= lhTotalPages(pEngine) ){
+			return VEDIS_CORRUPT;
 		}
 		/* Point to the target page */
 		rc = pEngine->pIo->xGet(pEngine->pIo->pHandle,iNext,&pPage);
@@ -15514,7 +15562,11 @@ static int lhRecordRemove(lhcell *pCell)
 		/* Discard overflow pages */
 		vedis_page *pOvfl;
 		pgno iNext = pCell->iOvfl;
+		pgno nPage = 0;
 		for(;;){
+			if( nPage++ >= lhTotalPages(pEngine) ){
+				return VEDIS_CORRUPT;
+			}
 			/* Point to the overflow page */
 			rc = pEngine->pIo->xGet(pEngine->pIo->pHandle,iNext,&pOvfl);
 			if( rc != VEDIS_OK ){
@@ -15603,6 +15655,7 @@ static int lhRecordOverwrite(
 	const unsigned char *zPtr,*zEnd;
 	vedis_page *pOvfl,*pOld,*pNew;
 	lhpage *pPage = pCell->pPage;
+	pgno nPage = 0;
 	sxu32 nAvail;
 	pgno iOvfl;
 	int rc;
@@ -15662,7 +15715,7 @@ static int lhRecordOverwrite(
 	SyBigEndianUnpack64(pOvfl->zData,&iOvfl);
 	pOld = pOvfl;
 	for(;;){
-		if( iOvfl == 0 ){
+		if( iOvfl == 0 || nPage++ >= lhTotalPages(pEngine) ){
 			/* No more overflow pages on the chain */
 			break;
 		}

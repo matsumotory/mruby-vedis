@@ -72,8 +72,9 @@ above, not `v.exec`, for a key or a value that comes from outside of the program
 ### The file of a store
 
 `Vedis.new "/path/to/vedis.db"` keeps the store in this file, with pages of 4096
-bytes. Put it into a directory that only the user of the program can write to:
-vedis relies on what is in the file.
+bytes. A page whose records do not fit into it is not read, and a file with
+pages of another size is not opened. Put the file into a directory that only the
+user of the program can write to all the same.
 
 A table (`HSET`, `SADD`, `LPUSH`) of such a store is in records whose keys start
 with a null byte and `vt`. The methods above do not reach these records: a key
