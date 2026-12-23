@@ -57,10 +57,10 @@
 /*
  * Raises RuntimeError for ret, which is not VEDIS_OK, of a function of vedis.
  *
- * The log of a store keeps the messages of all its errors, one on each line,
- * and vedis has no function that empties it: the exception has the last one.
- * The store stays open, and so do the others: vedis_lib_shutdown() closes all
- * stores of the process, so nothing here calls it.
+ * The log of the store has the messages of the call that returned ret, one on
+ * each line: the exception has the last one. The store stays open, and so do
+ * the others: vedis_lib_shutdown() closes all stores of the process, so nothing
+ * here calls it.
  */
 static void mrb_vedis_error(mrb_state *mrb, vedis *store, int ret)
 {
@@ -79,10 +79,7 @@ static void mrb_vedis_error(mrb_state *mrb, vedis *store, int ret)
     mrb_raise(mrb, E_RUNTIME_ERROR, "vedis unexpected error");
 }
 
-/*
- * Raises for an empty key before vedis does, because vedis adds a line to the
- * log of the store for each of them, which stays until the store is closed.
- */
+/* Raises for an empty key, with the message of vedis */
 static void mrb_vedis_check_key(mrb_state *mrb, size_t key_len)
 {
     if (key_len == 0) {
@@ -164,7 +161,7 @@ static vedis_int64 mrb_vedis_value_len(mrb_state *mrb, vedis *vstore, mrb_value 
     if (!vstore) {
         mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
     }
-    /* vedis adds a line to the log of the store for an empty key */
+    /* an empty key is an error for vedis */
     if (RSTRING_LEN(key) == 0 || vedis_kv_fetch(vstore, RSTRING_PTR(key), RSTRING_LEN(key), NULL, &len) != VEDIS_OK) {
         return -1;
     }

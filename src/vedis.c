@@ -3364,6 +3364,8 @@ VEDIS_PRIVATE int vedisProcessInput(vedis *pVedis,const char *zInput,sxu32 nByte
 {
 	SySet sToken;
 	int rc;
+	/* An input without a command has no result, not that of the last command */
+	vedisMemObjRelease(&pVedis->sResult);
 	/* Prepare the tokenizer */
 	SySetInit(&sToken,&pVedis->sMem,sizeof(SyToken));
 	/* Tokenize the input */
@@ -21368,6 +21370,20 @@ VEDIS_PRIVATE int vedisGetPageSize(void)
 	return iSize;
 }
 /*
+ * Empty the error log at the start of a call of the API: it has the messages
+ * of one call, and does not grow with each error of a store.
+ */
+static void vedisResetErrorLog(vedis *pStore)
+{
+	if( pStore->sErr.mByte > 1024 ){
+		/* A message has the name of an unknown command, however long it is */
+		SyBlobRelease(&pStore->sErr);
+		SyBlobInit(&pStore->sErr,&pStore->sMem);
+	}else{
+		SyBlobReset(&pStore->sErr);
+	}
+}
+/*
  * Generate an error message.
  */
 VEDIS_PRIVATE int vedisGenError(vedis *pStore,const char *zErr)
@@ -21814,6 +21830,7 @@ int vedis_exec(vedis *pStore,const char *zCmd,int nLen)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 /* Tokenize, parse and execute */
 	 rc = vedisProcessInput(pStore,zCmd,nLen < 0 ? /* Assume a null terminated string */ SyStrlen(zCmd) : (sxu32)nLen);
 #if defined(VEDIS_ENABLE_THREADS)
@@ -21840,6 +21857,7 @@ int vedis_exec_fmt(vedis *pStore,const char *zFmt,...)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 SyBlobInit(&sWorker,&pStore->sMem);
 	 va_start(ap,zFmt);
 	 SyBlobFormatAp(&sWorker,zFmt,ap);
@@ -22583,6 +22601,7 @@ int vedis_kv_store(vedis *pStore,const void *pKey,int nKeyLen,const void *pData,
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 rc = vedisKvStore(pStore,pKey,nKeyLen,pData,nDataLen);
 #if defined(VEDIS_ENABLE_THREADS)
 	 /* Leave DB mutex */
@@ -22610,6 +22629,7 @@ int vedis_kv_store_fmt(vedis *pStore,const void *pKey,int nKeyLen,const char *zF
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 SyBlobInit(&sWorker,&pStore->sMem);
 	 /* Format the data */
 	 va_start(ap,zFormat);
@@ -22671,6 +22691,7 @@ int vedis_kv_append(vedis *pStore,const void *pKey,int nKeyLen,const void *pData
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 rc = vedisKvAppend(pStore,pKey,nKeyLen,pData,nDataLen);
 #if defined(VEDIS_ENABLE_THREADS)
 	 /* Leave DB mutex */
@@ -22698,6 +22719,7 @@ int vedis_kv_append_fmt(vedis *pStore,const void *pKey,int nKeyLen,const char *z
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 SyBlobInit(&sWorker,&pStore->sMem);
 	 /* Format the data */
 	 va_start(ap,zFormat);
@@ -22773,6 +22795,7 @@ int vedis_kv_fetch(vedis *pStore,const void *pKey,int nKeyLen,void *pBuf,vedis_i
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 rc = vedisKvFetch(pStore,pKey,nKeyLen,pBuf,pBufLen);
 #if defined(VEDIS_ENABLE_THREADS)
 	 /* Leave DB mutex */
@@ -22828,6 +22851,7 @@ int vedis_kv_fetch_callback(vedis *pStore,const void *pKey,int nKeyLen,int (*xCo
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 rc = vedisKvFetchCallback(pStore,pKey,nKeyLen,xConsumer,pUserData);
 #if defined(VEDIS_ENABLE_THREADS)
 	 /* Leave DB mutex */
@@ -22890,6 +22914,7 @@ int vedis_kv_config(vedis *pStore,int iOp,...)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 /* Point to the underlying storage engine */
 	 pEngine = vedisPagerGetKvEngine(pStore);
 	 if( pEngine->pIo->pMethods->xConfig == 0 ){
@@ -22927,6 +22952,7 @@ int vedis_kv_delete(vedis *pStore,const void *pKey,int nKeyLen)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 rc = vedisKvDelete(pStore,pKey,nKeyLen);
 #if defined(VEDIS_ENABLE_THREADS)
 	 /* Leave DB mutex */
@@ -23043,6 +23069,7 @@ int vedis_begin(vedis *pStore)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 /* Begin the write transaction */
 	 rc = vedisPagerBegin(pStore->pPager);
 #if defined(VEDIS_ENABLE_THREADS)
@@ -23069,6 +23096,7 @@ int vedis_commit(vedis *pStore)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 /* Commit the transaction */
 	 rc = vedisPagerCommit(pStore->pPager);
 #if defined(VEDIS_ENABLE_THREADS)
@@ -23095,6 +23123,7 @@ int vedis_rollback(vedis *pStore)
 			 return VEDIS_ABORT; /* Another thread have released this instance */
 	 }
 #endif
+	 vedisResetErrorLog(pStore);
 	 /* Rollback the transaction */
 	 rc = vedisPagerRollback(pStore->pPager,TRUE);
 #if defined(VEDIS_ENABLE_THREADS)

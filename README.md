@@ -64,8 +64,10 @@ not have, `v.exists?(key)` tells the two apart, and `v.del(key)` raises
 `v.set`, `v.append` and `v.del`.
 
 `v.exec` runs a String with commands of vedis: `;` ends a command, and quotes
-hold a key or a value with blanks together. Use the methods above, not
-`v.exec`, for a key or a value that comes from outside of the program.
+hold a key or a value with blanks together. It returns the result of the last
+command, and `nil` when there is none. A command reads a key that is a number as
+one, so that `v.exec "SET 007 a"` stores the value of `v["7"]`. Use the methods
+above, not `v.exec`, for a key or a value that comes from outside of the program.
 
 ## Benchmark comparing Vedis with Redis
 
