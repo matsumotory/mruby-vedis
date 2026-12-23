@@ -54,24 +54,40 @@
 
 #define DONE mrb_gc_arena_restore(mrb, 0);
 
-static void mrb_vedis_error(mrb_state *mrb, vedis *store, const char *msg)
+/*
+ * Raises RuntimeError for ret, which is not VEDIS_OK, of a function of vedis.
+ *
+ * The log of a store keeps the messages of all its errors, one on each line,
+ * and vedis has no function that empties it: the exception has the last one.
+ * The store stays open, and so do the others: vedis_lib_shutdown() closes all
+ * stores of the process, so nothing here calls it.
+ */
+static void mrb_vedis_error(mrb_state *mrb, vedis *store, int ret)
 {
-    const char *err;
-    int elen = 0;
+    const char *err = NULL;
+    int elen = 0, start;
 
-    if (store) {
+    /* a key that is not there writes nothing into the log */
+    if (store && ret != VEDIS_NOTFOUND) {
         vedis_config(store, VEDIS_CONFIG_ERR_LOG, &err, &elen);
-        if (elen > 0) {
-            vedis_lib_shutdown();
-            mrb_raisef(mrb, E_RUNTIME_ERROR, "vedis error: %S", mrb_str_new_cstr(mrb, err));
-        }
-    } else {
-        if (msg) {
-            vedis_lib_shutdown();
-            mrb_raisef(mrb, E_RUNTIME_ERROR, "vedis error: %S", mrb_str_new_cstr(mrb, msg));
-        }
+    }
+    if (err && elen > 0) {
+        for (start = elen - 1; start > 0 && err[start - 1] != '\n'; start--)
+            ;
+        mrb_raisef(mrb, E_RUNTIME_ERROR, "vedis error: %S", mrb_str_new(mrb, err + start, elen - start));
     }
     mrb_raise(mrb, E_RUNTIME_ERROR, "vedis unexpected error");
+}
+
+/*
+ * Raises for an empty key before vedis does, because vedis adds a line to the
+ * log of the store for each of them, which stays until the store is closed.
+ */
+static void mrb_vedis_check_key(mrb_state *mrb, size_t key_len)
+{
+    if (key_len == 0) {
+        mrb_raise(mrb, E_RUNTIME_ERROR, "vedis error: Empty key\n");
+    }
 }
 
 static void mrb_vedis_ctx_free(mrb_state *mrb, void *p)
@@ -100,7 +116,7 @@ static mrb_value mrb_vedis_open(mrb_state *mrb, mrb_value self)
     argc = mrb_get_args(mrb, "|o", &db_file);
     ret = vedis_open(&vstore, argc == 0 ? ":mem:" : RSTRING_PTR(db_file));
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, 0, "Out of memory");
+        mrb_raise(mrb, E_RUNTIME_ERROR, "vedis error: Out of memory");
     }
     DATA_PTR(self) = vstore;
 
@@ -125,10 +141,11 @@ static mrb_value mrb_vedis_set(mrb_state *mrb, mrb_value self)
         default:
             mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
     }
+    mrb_vedis_check_key(mrb, strlen(key));
     val_obj = mrb_obj_as_string(mrb, val_obj);
     ret = vedis_kv_store(vstore, key, strlen(key), RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     }
 
     return val_obj;
@@ -153,13 +170,17 @@ static mrb_value mrb_vedis_get(mrb_state *mrb, mrb_value self)
         default:
             mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
     }
+    /* vedis_exec_fmt() does not check it */
+    if (!vstore) {
+        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
+    }
     ret = vedis_exec_fmt(vstore, "GET %s", key);
     if (ret != VEDIS_OK) {
         return mrb_nil_value();
     }
     ret = vedis_exec_result(vstore, &result);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     } else {
         const char *val = vedis_value_to_string(result, 0);
         return mrb_str_new_cstr(mrb, val);
@@ -205,9 +226,10 @@ static mrb_value mrb_vedis_del(mrb_state *mrb, mrb_value self)
     mrb_value key;
 
     mrb_get_args(mrb, "o", &key);
+    mrb_vedis_check_key(mrb, strlen(RSTRING_PTR(key)));
     ret = vedis_kv_delete(vstore, RSTRING_PTR(key), -1);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     }
 
     return key;
@@ -231,10 +253,11 @@ static mrb_value mrb_vedis_append_s(mrb_state *mrb, mrb_value key_obj, mrb_value
         default:
             mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
     }
+    mrb_vedis_check_key(mrb, key_len);
     val_obj = mrb_obj_as_string(mrb, val_obj);
     ret = vedis_kv_append(vstore, key, key_len, RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     }
     return mrb_true_value();
 }
@@ -284,13 +307,17 @@ static mrb_value mrb_vedis_exists(mrb_state *mrb, mrb_value self)
         default:
             mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
     }
+    /* vedis_exec_fmt() does not check it */
+    if (!vstore) {
+        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
+    }
     ret = vedis_exec_fmt(vstore, "EXISTS %s", key);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     }
     ret = vedis_exec_result(vstore, &result);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     }
     if (vedis_value_to_bool(result)) {
         return mrb_true_value();
@@ -317,13 +344,17 @@ static mrb_value mrb_vedis_strlen(mrb_state *mrb, mrb_value self)
         default:
             mrb_raise(mrb, E_RUNTIME_ERROR, "vedis key type is string or symbol");
     }
+    /* vedis_exec_fmt() does not check it */
+    if (!vstore) {
+        mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
+    }
     ret = vedis_exec_fmt(vstore, "STRLEN %s", key);
     if (ret != VEDIS_OK) {
         return mrb_nil_value();
     }
     ret = vedis_exec_result(vstore, &result);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
         return mrb_nil_value();
     } else {
         return mrb_fixnum_value(vedis_value_to_int(result));
@@ -337,12 +368,12 @@ static mrb_value mrb_vedis_close(mrb_state *mrb, mrb_value self)
 
     if (!vstore) { return self; }
 
+    /* vedis_close() frees the store also when it returns an error */
+    DATA_PTR(self) = NULL;
     ret = vedis_close(vstore);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, NULL, ret);
     }
-
-    DATA_PTR(self) = NULL;
 
     return self;
 }
@@ -354,7 +385,7 @@ static mrb_value mrb_vedis_commit(mrb_state *mrb, mrb_value self)
 
     ret = vedis_commit(vstore);
     if (ret != VEDIS_OK) {
-        mrb_vedis_error(mrb, vstore, 0);
+        mrb_vedis_error(mrb, vstore, ret);
     }
 
     return mrb_true_value();
