@@ -3010,8 +3010,8 @@ VEDIS_PRIVATE vedis_table * vedisFetchTable(vedis *pDb,vedis_value *pName,int cr
 			/* Table found */
 			return pTable;
 		}
-		/* Point to the next entry */
-		pTable = pTable->pNext;
+		/* Point to the next entry of the bucket */
+		pTable = pTable->pNextCol;
 	}
 	/* Try to load from disk */
 	pTable = vedisTableLoadFromDisk(pDb,&sName,iType,nHash);
