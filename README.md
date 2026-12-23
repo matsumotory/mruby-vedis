@@ -69,6 +69,21 @@ command, and `nil` when there is none. A command reads a key that is a number as
 one, so that `v.exec "SET 007 a"` stores the value of `v["7"]`. Use the methods
 above, not `v.exec`, for a key or a value that comes from outside of the program.
 
+### The file of a store
+
+`Vedis.new "/path/to/vedis.db"` keeps the store in this file, with pages of 4096
+bytes. Put it into a directory that only the user of the program can write to:
+vedis relies on what is in the file.
+
+A table (`HSET`, `SADD`, `LPUSH`) of such a store is in records whose keys start
+with a null byte and `vt`. The methods above do not reach these records: a key
+that starts in this way raises `RuntimeError` in `v[key] = value`, `v.set`,
+`v.append` and `v.del`, and the store has none in `v[key]`, `v.exists?` and
+`v.strlen`. In files of earlier versions, the records of two tables could have
+the same key. The first write to such a file, and the first use of a table in
+it, reads the whole file once and gives the records new keys, which earlier
+versions do not find.
+
 ## Benchmark comparing Vedis with Redis
 
 ### Simple benchmark

@@ -1664,6 +1664,7 @@ struct vedis
 	sxu32 nTableSize;                /* apTable[] size */
 	sxu32 nTable;                    /* apTable[] length */
 	vedis_table *pTableList;         /* List of vedis tables loaded in memory */
+	int bTableKeys;                  /* The tables of the file have the keys of vedisTableKey() */
 #if defined(VEDIS_ENABLE_THREADS)
 	const SyMutexMethods *pMethods;  /* Mutex methods */
 	SyMutex *pMutex;                 /* Per-handle mutex */
@@ -1792,6 +1793,7 @@ VEDIS_PRIVATE vedis_table_entry * vedisTableLastEntry(vedis_table *pTable);
 VEDIS_PRIVATE vedis_table_entry * vedisTableNextEntry(vedis_table *pTable);
 VEDIS_PRIVATE sxu32 vedisTableLength(vedis_table *pTable);
 VEDIS_PRIVATE vedis_table * vedisFetchTable(vedis *pDb,vedis_value *pName,int create_new,int iType);
+VEDIS_PRIVATE void vedisTablePrepare(vedis *pStore);
 VEDIS_PRIVATE vedis_table_entry * vedisTableGetRecordByIndex(vedis_table *pTable,sxu32 nIndex);
 VEDIS_PRIVATE vedis_table_entry * vedisTableGetRecord(vedis_table *pTable,vedis_value *pKey);
 VEDIS_PRIVATE int vedisTableInsertRecord(vedis_table *pTable,vedis_value *pKey,vedis_value *pData);
@@ -2031,6 +2033,55 @@ struct vedis_table
 };
 /* Table control flags */
 #define VEDIS_TABLE_DISK_LOAD 0x001 /* Decoding table entries from diks */
+#define VEDIS_TABLE_OLD_KEYS  0x002 /* The records of this table have the keys of vedisTableOldKey() */
+/*
+ * Keys of the records of a table in the file.
+ *
+ * All of them start with a prefix that keys of the application do not have.
+ * What follows tells the kind of the record, and is the same for one record
+ * only:
+ *   F                                          the keys are of this form
+ *   H <type> <name>                            the header of a table
+ *   E <type> <length of the name> <name> <ID>  an entry of a table
+ * The type is one digit. The length and the ID are 4 bytes, big-endian.
+ */
+#define VEDIS_TABLE_PREFIX     "\0vt"
+#define VEDIS_TABLE_FORMAT_KEY VEDIS_TABLE_PREFIX "F"
+static void vedisTableKey(SyBlob *pOut,const SyString *pName,int iType,const sxu32 *pId)
+{
+	unsigned char cType = (unsigned char)('0' + iType);
+	SyBlobAppend(pOut,VEDIS_TABLE_PREFIX,sizeof(VEDIS_TABLE_PREFIX)-1);
+	SyBlobAppend(pOut,pId ? "E" : "H",sizeof(char));
+	SyBlobAppend(pOut,(const void *)&cType,sizeof(char));
+	if( pId ){
+		SyBlobAppendBig32(pOut,pName->nByte);
+	}
+	SyBlobAppend(pOut,(const void *)pName->zString,pName->nByte);
+	if( pId ){
+		SyBlobAppendBig32(pOut,*pId);
+	}
+}
+/*
+ * The keys in the files of earlier versions of this gem. The type, the name and
+ * the ID follow each other without a border, so the key alone does not tell the
+ * table of a record. The data of an entry has its ID as well.
+ */
+static void vedisTableOldKey(SyBlob *pOut,const SyString *pName,int iType,const sxu32 *pId)
+{
+	if( pId ){
+		SyBlobFormat(pOut,"vt%z%d%u",pName,iType,*pId);
+	}else{
+		SyBlobFormat(pOut,"vt%d%z",iType,pName);
+	}
+}
+static void vedisTableRecordKey(vedis_table *pTable,SyBlob *pOut,const sxu32 *pId)
+{
+	if( pTable->iFlags & VEDIS_TABLE_OLD_KEYS ){
+		vedisTableOldKey(pOut,&pTable->sName,pTable->iTableType,pId);
+	}else{
+		vedisTableKey(pOut,&pTable->sName,pTable->iTableType,pId);
+	}
+}
 /*
  * Default hash function for int [i.e; 64-bit integer] keys.
  */
@@ -2541,7 +2592,7 @@ VEDIS_PRIVATE int VedisRemoveTableEntry(vedis_table *pTable,vedis_table_entry *p
 		/* Remove the entry from disk */
 		SyBlobInit(&sWorker,&pTable->pStore->sMem);
 		/* Build the key */
-		SyBlobFormat(&sWorker,"vt%z%d%u",&pTable->sName,pTable->iTableType,pEntry->nId);
+		vedisTableRecordKey(pTable,&sWorker,&pEntry->nId);
 		/* Perform the deletion */
 		rc = vedisKvDelete(pTable->pStore,SyBlobData(&sWorker),(int)SyBlobLength(&sWorker));
 		/* Cleanup */
@@ -2713,6 +2764,9 @@ static vedis_table * vedisNewTable(vedis *pStore,SyString *pName,int iType,sxu32
 	/* Fill-in */
 	pTable->iTableType = iType;
 	pTable->pStore = pStore;
+	if( !pStore->bTableKeys ){
+		pTable->iFlags |= VEDIS_TABLE_OLD_KEYS;
+	}
 	pTable->xIntHash  = VedisTableIntHash;
 	pTable->xBlobHash = VedisTableBinHash; 
 	zPtr = (char *)&pTable[1];
@@ -2748,7 +2802,7 @@ static int vedisTableSerialize(vedis_table *pTable)
 	}
 	SyBlobInit(&sWorker,&pStore->sMem);
 	/* Write the table header */
-	SyBlobFormat(&sWorker,"vt%d%z",pTable->iTableType,&pTable->sName);
+	vedisTableRecordKey(pTable,&sWorker,0);
 	nOfft = SyBlobLength(&sWorker);
 	/* table header */
 	SyBlobAppendBig16(&sWorker,VEDIS_TABLE_MAGIC); /* Magic number */
@@ -2771,6 +2825,7 @@ static int vedisTableEntrySerialize(vedis_table *pTable,vedis_table_entry *pEntr
 	vedis *pStore = pTable->pStore;
 	vedis_kv_methods *pMethods;
 	vedis_kv_engine *pEngine;
+	unsigned char zKey[8];
 	SyBlob sWorker;
 	sxu32 nByte = 0;
 	sxu32 nOfft;
@@ -2787,7 +2842,7 @@ static int vedisTableEntrySerialize(vedis_table *pTable,vedis_table_entry *pEntr
 	}
 	SyBlobInit(&sWorker,&pStore->sMem);
 	/* Prepare the key */
-	SyBlobFormat(&sWorker,"vt%z%d%u",&pTable->sName,pTable->iTableType,pEntry->nId);
+	vedisTableRecordKey(pTable,&sWorker,&pEntry->nId);
 	nOfft = SyBlobLength(&sWorker);
 	/* Prepare the payload */
 	SyBlobAppendBig16(&sWorker,VEDIS_TABLE_ENTRY_MAGIC); /* Magic */
@@ -2795,11 +2850,17 @@ static int vedisTableEntrySerialize(vedis_table *pTable,vedis_table_entry *pEntr
 	SyBlobAppend(&sWorker,(const void *)&pEntry->iType,sizeof(char)); /* Key type */
 	if( pEntry->iType == VEDIS_TABLE_ENTRY_BLOB_NODE ){
 		nByte = SyBlobLength(&pEntry->xKey.sKey);
+	}else if( pTable->iTableType != VEDIS_TABLE_LIST ){
+		/* An integer key. The entries of a list have only their number there. */
+		nByte = sizeof(zKey);
+		SyBigEndianPack64(zKey,(sxu64)pEntry->xKey.iKey);
 	}
 	SyBlobAppendBig32(&sWorker,nByte);
 	SyBlobAppendBig32(&sWorker,SyBlobLength(&pEntry->sData)); /* Data length */
 	if( pEntry->iType == VEDIS_TABLE_ENTRY_BLOB_NODE ){
 		SyBlobDup(&pEntry->xKey.sKey,&sWorker);
+	}else{
+		SyBlobAppend(&sWorker,(const void *)zKey,nByte);
 	}
 	SyBlobDup(&pEntry->sData,&sWorker);
 	/* Perform the write process */
@@ -2865,7 +2926,7 @@ static vedis_table * vedisTableUnserialize(
 /*
  * Unserialize a table entry.
  */
-static int vedisUnserializeEntry(vedis_table *pTable,const unsigned char *zPtr,sxu32 nByte)
+static int vedisUnserializeEntry(vedis_table *pTable,const unsigned char *zPtr,sxu32 nByte,sxu32 nEntryId)
 {
 	const unsigned char *zBuf = zPtr;
 	vedis_value sKey,sData;
@@ -2873,6 +2934,7 @@ static int vedisUnserializeEntry(vedis_table *pTable,const unsigned char *zPtr,s
 	SyString sEntry;
 	sxu16 iMagic;
 	sxu32 nId;
+	sxu32 nEntry = pTable->nEntry;
 	int iType;
 	
 	if( nByte < 2 /* Magic */ + 4 /* Unique ID */+ 1 /* type */ + 4 /* key length */ + 4 /* data length */ ){
@@ -2884,6 +2946,10 @@ static int vedisUnserializeEntry(vedis_table *pTable,const unsigned char *zPtr,s
 	}
 	zBuf += 2; /* Magic */
 	SyBigEndianUnpack32(zBuf,&nId);
+	if( nId != nEntryId ){
+		/* An entry of another table, see vedisTableOldKey() */
+		return VEDIS_CORRUPT;
+	}
 	zBuf += 4; /* Unique ID */
 	iType = (int)zBuf[0];
 	if( iType != VEDIS_TABLE_ENTRY_BLOB_NODE && iType != VEDIS_TABLE_ENTRY_INT_NODE ){
@@ -2895,16 +2961,22 @@ static int vedisUnserializeEntry(vedis_table *pTable,const unsigned char *zPtr,s
 	SyBigEndianUnpack32(zBuf,&nData); /* Data */
 	zBuf += 4;
 	/* Sanity check */
-	if(  (sxu32)(&zPtr[nByte] - zBuf) != nKey + nData ){
+	if( (sxu64)(&zPtr[nByte] - zBuf) != (sxu64)nKey + nData ){
 		return VEDIS_CORRUPT;
 	}
-	SyStringInitFromBuf(&sEntry,zBuf,nKey);
-	vedisMemObjInitFromString(pTable->pStore,&sKey,&sEntry);
+	if( iType == VEDIS_TABLE_ENTRY_INT_NODE && nKey == 8 ){
+		sxu64 iKey;
+		SyBigEndianUnpack64(zBuf,&iKey);
+		vedisMemObjInitFromInt(pTable->pStore,&sKey,(sxi64)iKey);
+	}else{
+		SyStringInitFromBuf(&sEntry,zBuf,nKey);
+		vedisMemObjInitFromString(pTable->pStore,&sKey,&sEntry);
+	}
 	zBuf += nKey;
 	SyStringInitFromBuf(&sEntry,zBuf,nData);
 	vedisMemObjInitFromString(pTable->pStore,&sData,&sEntry);
 	/* Perform the insertion */
-	if( VEDIS_OK == vedisTableInsert(pTable,nKey > 0 ? &sKey : 0,nData > 0 ? &sData : 0) ){
+	if( VEDIS_OK == vedisTableInsert(pTable,nKey > 0 ? &sKey : 0,nData > 0 ? &sData : 0) && pTable->nEntry > nEntry ){
 		/* Set the real ID */
 		pTable->pLast->nId = nId;
 		if( pTable->nLastID > 0 ){
@@ -2917,10 +2989,207 @@ static int vedisUnserializeEntry(vedis_table *pTable,const unsigned char *zPtr,s
 	return VEDIS_OK;
 }
 /*
+ * A record of a table with a key of vedisTableOldKey(). Its key and its data
+ * are in one buffer, one after the other.
+ */
+typedef struct vedis_old_record vedis_old_record;
+struct vedis_old_record
+{
+	sxu32 nKey;    /* Offset of the key */
+	sxu32 nData;   /* Offset of the data, which is the end of the key */
+	sxu32 nEnd;    /* Offset of the end of the data */
+	sxu32 nName;   /* Offset of the name of the table in the key */
+	sxu32 nNameLen;
+	int iType;     /* Type of the table */
+	int bEntry;    /* An entry, not a header */
+	sxu32 nId;     /* ID of the entry */
+};
+/*
+ * Tell if a record belongs to a table, by its key and its data. The data of an
+ * entry has the ID, so the parts of the key are clear from its end.
+ */
+static int vedisTableOldRecord(const char *zKey,sxu32 nKey,const unsigned char *zData,sxu32 nData,vedis_old_record *pRec)
+{
+	sxu32 n,nEntryKey,nEntryData;
+	sxu16 iMagic;
+	if( nKey < 4 || zKey[0] != 'v' || zKey[1] != 't' || nData < 10 ){
+		return 0;
+	}
+	SyBigEndianUnpack16(zData,&iMagic);
+	if( iMagic == VEDIS_TABLE_MAGIC && nData == 10 ){
+		pRec->bEntry = 0;
+		pRec->iType = zKey[2] - '0';
+		pRec->nName = 3;
+	}else if( iMagic == VEDIS_TABLE_ENTRY_MAGIC && nData >= 15 ){
+		SyBigEndianUnpack32(&zData[2],&pRec->nId);
+		SyBigEndianUnpack32(&zData[7],&nEntryKey);
+		SyBigEndianUnpack32(&zData[11],&nEntryData);
+		if( (sxu64)nEntryKey + nEntryData != nData - 15 ){
+			return 0;
+		}
+		n = pRec->nId;
+		do{
+			/* The digits of the ID */
+			if( nKey < 5 || zKey[nKey-1] != '0' + (char)(n % 10) ){
+				return 0;
+			}
+			nKey--;
+			n /= 10;
+		}while( n > 0 );
+		pRec->bEntry = 1;
+		pRec->iType = zKey[nKey-1] - '0';
+		pRec->nName = 2;
+	}else{
+		return 0;
+	}
+	pRec->nNameLen = nKey - 3;
+	return pRec->iType >= VEDIS_TABLE_HASH && pRec->iType <= VEDIS_TABLE_LIST;
+}
+/*
+ * Collect the records with the keys of vedisTableOldKey().
+ */
+static int vedisTableCollect(vedis *pStore,SyBlob *pBuf,SySet *pSet)
+{
+	vedis_kv_methods *pMethods = vedisPagerGetKvEngine(pStore)->pIo->pMethods;
+	vedis_old_record sRec;
+	vedis_kv_cursor *pCur;
+	vedis_int64 nData;
+	int nKey;
+	int rc;
+	rc = vedisInitCursor(pStore,&pCur);
+	if( rc != VEDIS_OK ){
+		return rc;
+	}
+	for( rc = pMethods->xFirst(pCur) ; rc == VEDIS_OK && pMethods->xValid(pCur) ; rc = pMethods->xNext(pCur) ){
+		if( pMethods->xKeyLength(pCur,&nKey) != VEDIS_OK || nKey < 4 ||
+			pMethods->xDataLength(pCur,&nData) != VEDIS_OK || nData < 10 ){
+				continue;
+		}
+		SyZero(&sRec,sizeof(sRec));
+		sRec.nKey = SyBlobLength(pBuf);
+		rc = pMethods->xKey(pCur,vedisDataConsumer,pBuf);
+		if( rc != VEDIS_OK ){
+			break;
+		}
+		sRec.nData = SyBlobLength(pBuf);
+		if( sRec.nData - sRec.nKey >= 4 && SyMemcmp(SyBlobDataAt(pBuf,sRec.nKey),"vt",2) == 0 ){
+			rc = pMethods->xData(pCur,vedisDataConsumer,pBuf);
+			if( rc != VEDIS_OK ){
+				break;
+			}
+			sRec.nEnd = SyBlobLength(pBuf);
+			if( vedisTableOldRecord((const char *)SyBlobDataAt(pBuf,sRec.nKey),sRec.nData - sRec.nKey,
+				(const unsigned char *)SyBlobDataAt(pBuf,sRec.nData),sRec.nEnd - sRec.nData,&sRec) ){
+					if( SySetPut(pSet,(const void *)&sRec) != SXRET_OK ){
+						rc = VEDIS_NOMEM;
+						break;
+					}
+					continue;
+			}
+		}
+		/* Not a record of a table */
+		pBuf->nByte = sRec.nKey;
+	}
+	vedisReleaseCursor(pStore,pCur);
+	return rc == VEDIS_DONE || rc == VEDIS_EOF ? VEDIS_OK : rc;
+}
+/*
+ * Write the collected records with the keys of vedisTableKey(), and remove
+ * those with the old ones.
+ */
+static int vedisTableRewrite(vedis *pStore,SyBlob *pBuf,SySet *pSet)
+{
+	vedis_kv_engine *pEngine = vedisPagerGetKvEngine(pStore);
+	vedis_kv_methods *pMethods = pEngine->pIo->pMethods;
+	vedis_old_record *aRec = (vedis_old_record *)SySetBasePtr(pSet);
+	SyString sName;
+	SyBlob sKey;
+	sxu32 n;
+	int rc = VEDIS_OK;
+	SyBlobInit(&sKey,&pStore->sMem);
+	for( n = 0 ; rc == VEDIS_OK && n < SySetUsed(pSet) ; ++n ){
+		SyBlobReset(&sKey);
+		SyStringInitFromBuf(&sName,(const char *)SyBlobDataAt(pBuf,aRec[n].nKey + aRec[n].nName),aRec[n].nNameLen);
+		vedisTableKey(&sKey,&sName,aRec[n].iType,aRec[n].bEntry ? &aRec[n].nId : 0);
+		rc = pMethods->xReplace(pEngine,SyBlobData(&sKey),(int)SyBlobLength(&sKey),
+			SyBlobDataAt(pBuf,aRec[n].nData),aRec[n].nEnd - aRec[n].nData);
+	}
+	for( n = 0 ; rc == VEDIS_OK && n < SySetUsed(pSet) ; ++n ){
+		rc = vedisKvDelete(pStore,SyBlobDataAt(pBuf,aRec[n].nKey),(int)(aRec[n].nData - aRec[n].nKey));
+	}
+	SyBlobRelease(&sKey);
+	return rc;
+}
+/*
+ * Tell the tables in memory which keys their records have.
+ */
+static void vedisTableSetKeys(vedis *pStore,int bTableKeys)
+{
+	vedis_table *pTable = pStore->pTableList;
+	sxu32 n;
+	pStore->bTableKeys = bTableKeys;
+	for( n = 0 ; n < pStore->nTable ; ++n ){
+		if( bTableKeys ){
+			pTable->iFlags &= ~VEDIS_TABLE_OLD_KEYS;
+		}else{
+			pTable->iFlags |= VEDIS_TABLE_OLD_KEYS;
+		}
+		pTable = pTable->pNext;
+	}
+}
+/*
+ * Called before a table of the file is used and before a record is written:
+ * makes sure that the records of all tables have the keys of vedisTableKey().
+ * That is so from the first write to a new file on. A file from before is read
+ * once as a whole. When this process cannot write to it, its tables stay as
+ * they are, and the next call tries it again.
+ */
+VEDIS_PRIVATE void vedisTablePrepare(vedis *pStore)
+{
+	vedis_kv_engine *pEngine = vedisPagerGetKvEngine(pStore);
+	const int nKey = (int)sizeof(VEDIS_TABLE_FORMAT_KEY)-1;
+	SyBlob sBuf;
+	SySet sSet;
+	int rc;
+	if( pStore->bTableKeys || vedisPagerisMemStore(pStore) || pEngine->pIo->pMethods->xReplace == 0 ){
+		return;
+	}
+	rc = vedisKvFetchCallback(pStore,VEDIS_TABLE_FORMAT_KEY,nKey,0,0);
+	if( rc == VEDIS_OK ){
+		vedisTableSetKeys(pStore,1);
+	}
+	if( rc != VEDIS_NOTFOUND ){
+		return;
+	}
+	/* This fails at once while another process writes to the file */
+	rc = pEngine->pIo->pMethods->xReplace(pEngine,VEDIS_TABLE_FORMAT_KEY,nKey,"2",1);
+	if( rc != VEDIS_OK ){
+		return;
+	}
+	SyBlobInit(&sBuf,&pStore->sMem);
+	SySetInit(&sSet,&pStore->sMem,sizeof(vedis_old_record));
+	rc = vedisTableCollect(pStore,&sBuf,&sSet);
+	if( rc == VEDIS_OK ){
+		rc = vedisTableRewrite(pStore,&sBuf,&sSet);
+	}
+	SySetRelease(&sSet);
+	SyBlobRelease(&sBuf);
+	if( rc == VEDIS_OK ){
+		/* The commit writes the headers of the tables in memory as well */
+		vedisTableSetKeys(pStore,1);
+		rc = vedisPagerCommit(pStore->pPager);
+	}
+	if( rc != VEDIS_OK ){
+		vedisTableSetKeys(pStore,0);
+		vedisPagerRollback(pStore->pPager,TRUE);
+	}
+}
+/*
  * Fetch a table from disk and load its entries.
  */
 static vedis_table * vedisTableLoadFromDisk(vedis *pStore,SyString *pName,int iType,sxu32 nHash)
 {
+	void (*xKey)(SyBlob *,const SyString *,int,const sxu32 *) = pStore->bTableKeys ? vedisTableKey : vedisTableOldKey;
 	vedis_table *pTable;
 	SyBlob sWorker;
 	sxu32 nLastID;
@@ -2936,7 +3205,7 @@ static vedis_table * vedisTableLoadFromDisk(vedis *pStore,SyString *pName,int iT
 	}
 	/* Go fetch */
 	SyBlobInit(&sWorker,&pStore->sMem);
-	SyBlobFormat(&sWorker,"vt%d%z",iType,pName);
+	xKey(&sWorker,pName,iType,0);
 	nOfft = SyBlobLength(&sWorker);
 	rc = vedisKvFetchCallback(pStore,SyBlobData(&sWorker),(int)nOfft,vedisDataConsumer,&sWorker);
 	if( rc != VEDIS_OK ){
@@ -2952,21 +3221,22 @@ static vedis_table * vedisTableLoadFromDisk(vedis *pStore,SyString *pName,int iT
 	}
 	pTable->iFlags |= VEDIS_TABLE_DISK_LOAD;
 	pTable->nLastID = nLastID;
-	/* Unserialize table entries */
-	n = nId = 0;
-	for( ;; ){
-		if( n >= nEntry ){
-			break;
-		}
+	/* Unserialize table entries. The number of the entries in the header can be
+	 * larger than what the file has, but no entry has an ID from nLastID on.
+	 */
+	n = 0;
+	for( nId = 0 ; n < nEntry && nId < nLastID ; nId++ ){
 		SyBlobReset(&sWorker);
 		/* Read the entry */
-		SyBlobFormat(&sWorker,"vt%z%d%u",&pTable->sName,pTable->iTableType,nId++);
+		vedisTableRecordKey(pTable,&sWorker,&nId);
 		nOfft = SyBlobLength(&sWorker);
 		rc = vedisKvFetchCallback(pStore,SyBlobData(&sWorker),nOfft,vedisDataConsumer,&sWorker);
 		if( rc == VEDIS_OK ){
 			/* Decode the entry */
-			vedisUnserializeEntry(pTable,(const unsigned char *)SyBlobDataAt(&sWorker,nOfft),SyBlobLength(&sWorker) - nOfft);
-			n++;
+			rc = vedisUnserializeEntry(pTable,(const unsigned char *)SyBlobDataAt(&sWorker,nOfft),SyBlobLength(&sWorker) - nOfft,nId);
+			if( rc == VEDIS_OK ){
+				n++;
+			}
 		}else if( rc != VEDIS_NOTFOUND ){
 			break;
 		}
@@ -2999,6 +3269,7 @@ VEDIS_PRIVATE vedis_table * vedisFetchTable(vedis *pDb,vedis_value *pName,int cr
 		return 0;
 	}
 	SyStringInitFromBuf(&sName,zName,nByte);
+	vedisTablePrepare(pDb);
 	/* Fetch table */
 	nHash = SyBinHash(sName.zString,sName.nByte);
 	pTable = pDb->apTable[nHash & (pDb->nTableSize - 1)];
@@ -22606,6 +22877,7 @@ static int vedisKvStore(vedis *pStore,const void *pKey,int nKeyLen,const void *p
 			 vedisGenError(pStore,"Empty key");
 			 rc = VEDIS_EMPTY;
 		 }else{
+			 vedisTablePrepare(pStore);
 			 /* Perform the requested operation */
 			 rc = pEngine->pIo->pMethods->xReplace(pEngine,pKey,nKeyLen,pData,nDataLen);
 		 }
@@ -22696,6 +22968,7 @@ static int vedisKvAppend(vedis *pStore,const void *pKey,int nKeyLen,const void *
 			 vedisGenError(pStore,"Empty key");
 			 rc = VEDIS_EMPTY;
 		 }else{
+			 vedisTablePrepare(pStore);
 			 /* Perform the requested operation */
 			 rc = pEngine->pIo->pMethods->xAppend(pEngine,pKey,nKeyLen,pData,nDataLen);
 		 }

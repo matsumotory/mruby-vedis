@@ -79,11 +79,20 @@ static void mrb_vedis_error(mrb_state *mrb, vedis *store, int ret)
     mrb_raise(mrb, E_RUNTIME_ERROR, "vedis unexpected error");
 }
 
-/* Raises for an empty key, with the message of vedis */
-static void mrb_vedis_check_key(mrb_state *mrb, size_t key_len)
+/* Whether vedis has the records of its tables under such keys (VEDIS_TABLE_PREFIX) */
+static mrb_bool mrb_vedis_reserved_key(mrb_value key)
 {
-    if (key_len == 0) {
+    return RSTRING_LEN(key) >= 3 && memcmp(RSTRING_PTR(key), "\0vt", 3) == 0;
+}
+
+/* Raises for a key that a record of the program cannot have */
+static void mrb_vedis_check_key(mrb_state *mrb, mrb_value key)
+{
+    if (RSTRING_LEN(key) == 0) {
         mrb_raise(mrb, E_RUNTIME_ERROR, "vedis error: Empty key\n");
+    }
+    if (mrb_vedis_reserved_key(key)) {
+        mrb_raise(mrb, E_RUNTIME_ERROR, "vedis error: Reserved key\n");
     }
 }
 
@@ -139,7 +148,7 @@ static mrb_value mrb_vedis_set(mrb_state *mrb, mrb_value self)
 
     mrb_get_args(mrb, "oo", &key_obj, &val_obj);
     key = mrb_vedis_key(mrb, key_obj);
-    mrb_vedis_check_key(mrb, RSTRING_LEN(key));
+    mrb_vedis_check_key(mrb, key);
     val_obj = mrb_obj_as_string(mrb, val_obj);
     ret = vedis_kv_store(vstore, RSTRING_PTR(key), RSTRING_LEN(key), RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
     if (ret != VEDIS_OK) {
@@ -162,7 +171,8 @@ static vedis_int64 mrb_vedis_value_len(mrb_state *mrb, vedis *vstore, mrb_value 
         mrb_vedis_error(mrb, NULL, VEDIS_CORRUPT);
     }
     /* an empty key is an error for vedis */
-    if (RSTRING_LEN(key) == 0 || vedis_kv_fetch(vstore, RSTRING_PTR(key), RSTRING_LEN(key), NULL, &len) != VEDIS_OK) {
+    if (RSTRING_LEN(key) == 0 || mrb_vedis_reserved_key(key) ||
+        vedis_kv_fetch(vstore, RSTRING_PTR(key), RSTRING_LEN(key), NULL, &len) != VEDIS_OK) {
         return -1;
     }
     return len;
@@ -229,7 +239,7 @@ static mrb_value mrb_vedis_del(mrb_state *mrb, mrb_value self)
 
     mrb_get_args(mrb, "o", &key_obj);
     key = mrb_vedis_key(mrb, key_obj);
-    mrb_vedis_check_key(mrb, RSTRING_LEN(key));
+    mrb_vedis_check_key(mrb, key);
     ret = vedis_kv_delete(vstore, RSTRING_PTR(key), RSTRING_LEN(key));
     if (ret != VEDIS_OK) {
         mrb_vedis_error(mrb, vstore, ret);
@@ -243,7 +253,7 @@ static mrb_value mrb_vedis_append_s(mrb_state *mrb, mrb_value key_obj, mrb_value
     int ret;
     mrb_value key = mrb_vedis_key(mrb, key_obj);
 
-    mrb_vedis_check_key(mrb, RSTRING_LEN(key));
+    mrb_vedis_check_key(mrb, key);
     val_obj = mrb_obj_as_string(mrb, val_obj);
     ret = vedis_kv_append(vstore, RSTRING_PTR(key), RSTRING_LEN(key), RSTRING_PTR(val_obj), RSTRING_LEN(val_obj));
     if (ret != VEDIS_OK) {
