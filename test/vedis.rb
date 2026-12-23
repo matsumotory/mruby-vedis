@@ -111,3 +111,73 @@ assert("Vedis#close") do
   v.close
   v.close # ignore second close
 end
+
+# The message of the exception that the block raises
+def vedis_error
+  yield
+  nil
+rescue RuntimeError => e
+  e.message
+end
+
+assert("Vedis, the stores after an error") do
+  v = Vedis.new
+  other = Vedis.new
+  v["hoge"] = "fuga"
+  other["hoge"] = "piyo"
+
+  3.times do
+    # the message is that of this error alone
+    assert_equal "vedis error: Empty key\n", vedis_error { v[""] = "a" }
+    assert_equal "vedis error: Empty key\n", vedis_error { v.append("", "a") }
+    assert_equal "vedis error: Empty key\n", vedis_error { v.del("") }
+    # a key that the store does not have
+    assert_equal "vedis unexpected error", vedis_error { v.del("nokey") }
+
+    assert_equal "fuga", v["hoge"]
+    assert_equal "piyo", other["hoge"]
+    v["count"] = "1"
+    assert_equal "1", v["count"]
+    assert_equal "count", v.del("count")
+  end
+
+  v.close
+  assert_equal "piyo", other["hoge"]
+  other.close
+end
+
+assert("Vedis, the stores after an error of the database file") do
+  other = Vedis.new
+  other["hoge"] = "piyo"
+  v = Vedis.new "/nonexistent/mruby-vedis-test/test.db"
+
+  messages = (1..3).map { vedis_error { v["hoge"] = "fuga" } }
+  assert_equal 0, messages[0].index("vedis error: ")
+  assert_true messages[0].size > "vedis error: \n".size
+  # one error, not all errors since the store was opened
+  assert_equal messages[0], messages[1]
+  assert_equal messages[0], messages[2]
+
+  assert_equal "piyo", other["hoge"]
+  begin
+    v.close
+  rescue RuntimeError
+  end
+  assert_equal "piyo", other["hoge"]
+  other.close
+end
+
+assert("Vedis, a store that is closed") do
+  v = Vedis.new
+  v["hoge"] = "fuga"
+  v.close
+
+  assert_raise(RuntimeError) { v["hoge"] }
+  assert_raise(RuntimeError) { v["hoge"] = "fuga" }
+  assert_raise(RuntimeError) { v.exists?("hoge") }
+  assert_raise(RuntimeError) { v.strlen("hoge") }
+  assert_raise(RuntimeError) { v.append("hoge", "fuga") }
+  assert_raise(RuntimeError) { v.del("hoge") }
+  assert_raise(RuntimeError) { v.commit }
+  assert_nil v.exec("GET hoge")
+end
