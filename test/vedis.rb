@@ -350,24 +350,25 @@ assert("Vedis, many changes of a file") do
     (x >> 8) % n
   end
 
-  sizes = {}
+  sizes = [nil] * 200
   vedis_file(true) do |v|
     1000.times do
-      key = "key#{random.call(200)}"
+      i = random.call(200)
+      key = "key#{i}"
       if random.call(4) > 0
-        sizes[key] = random.call(8000)
-        v[key] = "v" * sizes[key]
-      elsif sizes[key]
+        sizes[i] = random.call(8000)
+        v[key] = "v" * sizes[i]
+      elsif sizes[i]
         assert_equal key, v.del(key)
-        sizes.delete key
+        sizes[i] = nil
       end
     end
   end
   vedis_file(:last) do |v|
     200.times do |i|
       key = "key#{i}"
-      assert_equal [key, !sizes[key].nil?], [key, v.exists?(key)]
-      assert_equal [key, sizes[key]], [key, v[key].size] if sizes[key]
+      assert_equal [key, !sizes[i].nil?], [key, v.exists?(key)]
+      assert_equal [key, sizes[i]], [key, v[key].size] if sizes[i]
     end
   end
 end
